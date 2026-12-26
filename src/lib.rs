@@ -7,12 +7,11 @@
 //! - [`apk`]: minimal Android binary XML manifest parser + APK grouping
 //! - [`gms`]: GApps/GMS bundle extraction, ordering and detection
 //! - [`manager`]: device lifecycle + persisted state
+//! - [`api`]: axum HTTP API
 //! - [`prereqs`]: host prerequisite checks (`avmm doctor`)
-//! - [`command`]: subprocess runner with timeouts and captured output
-//! - [`error`]: API error variants mapped to HTTP responses
-//! - [`util`]: time, hashing, temp workspaces and path helpers
 
 pub mod adb;
+pub mod api;
 pub mod apk;
 pub mod command;
 pub mod config;
