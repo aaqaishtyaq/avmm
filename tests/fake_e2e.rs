@@ -4,7 +4,8 @@ mod common;
 
 use std::time::Duration;
 
-use avmm::manager::{DeviceState, Manager};
+use avmm::device::DeviceState;
+use avmm::manager::Manager;
 use common::*;
 use reqwest::StatusCode;
 use serde_json::{json, Value};

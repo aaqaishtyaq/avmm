@@ -5,6 +5,7 @@
 //! - [`cuttlefish`]: `cvd` CLI invocation builders + status JSON parsing
 //! - [`adb`]: adb operations (wait for boot, install APKs, screencap, packages)
 //! - [`apk`]: minimal Android binary XML manifest parser + APK grouping
+//! - [`device`]: persisted device model, API request/report shapes and validation
 //! - [`gms`]: GApps/GMS bundle extraction, ordering and detection
 //! - [`manager`]: device lifecycle + persisted state
 //! - [`api`]: axum HTTP API
@@ -16,6 +17,7 @@ pub mod apk;
 pub mod command;
 pub mod config;
 pub mod cuttlefish;
+pub mod device;
 pub mod error;
 pub mod gms;
 pub mod manager;

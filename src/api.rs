@@ -31,11 +31,12 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::cuttlefish;
+use crate::device::{
+    ApkInstallReport, CreateDeviceRequest, DeleteReport, DeviceRecord, ForkDeviceRequest,
+};
 use crate::error::ApiError;
 use crate::gms::{self, GmsLiveStatus};
-use crate::manager::{
-    ApkInstallReport, CreateDeviceRequest, DeviceRecord, DeviceState, ForkDeviceRequest, Manager,
-};
+use crate::manager::Manager;
 use crate::prereqs;
 use crate::upload::{parse_bool, UploadPart, UploadStaging};
 use crate::util::{self, TempWorkspace};
@@ -170,7 +171,7 @@ async fn get_device(
 async fn delete_device(
     State(manager): State<Arc<Manager>>,
     Path(id): Path<String>,
-) -> Result<Json<crate::manager::DeleteReport>, ApiError> {
+) -> Result<Json<DeleteReport>, ApiError> {
     Ok(Json(manager.delete_device(&id).await?))
 }
 
@@ -236,7 +237,7 @@ async fn upload_apks(
         .get(&id)
         .await
         .ok_or_else(|| ApiError::not_found(&id))?;
-    ensure_running(&record)?;
+    record.require_running()?;
 
     let workspace = TempWorkspace::create(&manager.settings.tmp_dir(), "apk").await?;
     let mut staging = UploadStaging::new(
@@ -320,7 +321,7 @@ async fn install_gms(
             .get(&id)
             .await
             .ok_or_else(|| ApiError::not_found(&id))?;
-        ensure_running(&record)?;
+        record.require_running()?;
 
         let workspace = TempWorkspace::create(&manager.settings.tmp_dir(), "gms-upload").await?;
         let mut multipart = Multipart::from_request(request, &())
@@ -444,33 +445,6 @@ async fn screenshot(
         .headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     Ok(response)
-}
-
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
-
-fn ensure_running(record: &DeviceRecord) -> Result<(), ApiError> {
-    if record.state == DeviceState::Paused {
-        return Err(ApiError::Conflict(format!(
-            "device '{}' is paused; resume it first",
-            record.id
-        )));
-    }
-    if record.state != DeviceState::Running || !record.boot_completed {
-        return Err(ApiError::Conflict(format!(
-            "device '{}' is not running (state: {})",
-            record.id,
-            record.state.as_str()
-        )));
-    }
-    if record.adb_serial.is_none() {
-        return Err(ApiError::Conflict(format!(
-            "device '{}' has no ADB serial yet",
-            record.id
-        )));
-    }
-    Ok(())
 }
 
 #[cfg(test)]
