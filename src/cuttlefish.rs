@@ -132,30 +132,35 @@ pub fn create_args(group_name: &str, spec: &CvdCreateSpec) -> Vec<String> {
     args
 }
 
-pub fn status_args(group_name: &str) -> Vec<String> {
+fn group_command_args(group_name: &str, subcommand: &str) -> Vec<String> {
     vec![
         format!("--group_name={group_name}"),
-        "status".to_string(),
-        "--print".to_string(),
+        subcommand.to_string(),
     ]
 }
 
+pub fn status_args(group_name: &str) -> Vec<String> {
+    let mut args = group_command_args(group_name, "status");
+    args.push("--print".to_string());
+    args
+}
+
 pub fn stop_args(group_name: &str) -> Vec<String> {
-    vec![format!("--group_name={group_name}"), "stop".to_string()]
+    group_command_args(group_name, "stop")
 }
 
 pub fn remove_args(group_name: &str) -> Vec<String> {
-    vec![format!("--group_name={group_name}"), "remove".to_string()]
+    group_command_args(group_name, "remove")
 }
 
 /// `cvd --group_name=<group> suspend` — suspends the guest via crosvm (`crosvm suspend --full`).
 pub fn suspend_args(group_name: &str) -> Vec<String> {
-    vec![format!("--group_name={group_name}"), "suspend".to_string()]
+    group_command_args(group_name, "suspend")
 }
 
 /// `cvd --group_name=<group> resume` — resumes a suspended crosvm guest.
 pub fn resume_args(group_name: &str) -> Vec<String> {
-    vec![format!("--group_name={group_name}"), "resume".to_string()]
+    group_command_args(group_name, "resume")
 }
 
 /// Resolve `host_path` / `product_path` for a directory populated by `cvd fetch`.
@@ -316,6 +321,42 @@ impl Cvd {
         command::run(spec).await.map_err(|e| e.to_string())
     }
 
+    /// Run a `cvd` command and turn spawn errors, timeouts and non-zero exits into a
+    /// consistent message: `` `cvd <action>` failed for <subject>: <detail> ``.
+    async fn run_action(
+        &self,
+        args: Vec<String>,
+        timeout: Duration,
+        action: &str,
+        subject: &str,
+    ) -> Result<CommandOutput, String> {
+        let out = self
+            .run(args, timeout)
+            .await
+            .map_err(|e| format!("{action} failed for {subject}: {e}"))?;
+        if out.success {
+            Ok(out)
+        } else {
+            Err(format!(
+                "{action} failed for {subject}: {}",
+                out.failure_summary()
+            ))
+        }
+    }
+
+    async fn run_group_action(
+        &self,
+        group_name: &str,
+        subcommand: &str,
+        args: Vec<String>,
+        timeout: Duration,
+    ) -> Result<(), String> {
+        let action = format!("`cvd {subcommand}`");
+        let subject = format!("group {group_name}");
+        self.run_action(args, timeout, &action, &subject).await?;
+        Ok(())
+    }
+
     pub async fn help(&self, timeout: Duration) -> Result<CommandOutput, String> {
         self.run(vec!["help".to_string()], timeout).await
     }
@@ -326,18 +367,10 @@ impl Cvd {
         target_dir: &Path,
         timeout: Duration,
     ) -> Result<(), String> {
-        let out = self
-            .run(fetch_args(build, target_dir), timeout)
-            .await
-            .map_err(|e| format!("`cvd fetch` failed for build {build}: {e}"))?;
-        if out.success {
-            Ok(())
-        } else {
-            Err(format!(
-                "`cvd fetch` failed for build {build}: {}",
-                out.failure_summary()
-            ))
-        }
+        let subject = format!("build {build}");
+        self.run_action(fetch_args(build, target_dir), timeout, "`cvd fetch`", &subject)
+            .await?;
+        Ok(())
     }
 
     pub async fn create(
@@ -346,18 +379,13 @@ impl Cvd {
         spec: &CvdCreateSpec,
         timeout: Duration,
     ) -> Result<(), String> {
-        let out = self
-            .run(create_args(group_name, spec), timeout)
-            .await
-            .map_err(|e| format!("`cvd create` failed for group {group_name}: {e}"))?;
-        if out.success {
-            Ok(())
-        } else {
-            Err(format!(
-                "`cvd create` failed for group {group_name}: {}",
-                out.failure_summary()
-            ))
-        }
+        self.run_group_action(
+            group_name,
+            "create",
+            create_args(group_name, spec),
+            timeout,
+        )
+        .await
     }
 
     pub async fn status(
@@ -365,77 +393,31 @@ impl Cvd {
         group_name: &str,
         timeout: Duration,
     ) -> Result<Vec<StatusEntry>, String> {
+        let subject = format!("group {group_name}");
         let out = self
-            .run(status_args(group_name), timeout)
-            .await
-            .map_err(|e| format!("`cvd status` failed for group {group_name}: {e}"))?;
-        if !out.success {
-            return Err(format!(
-                "`cvd status` failed for group {group_name}: {}",
-                out.failure_summary()
-            ));
-        }
+            .run_action(status_args(group_name), timeout, "`cvd status`", &subject)
+            .await?;
         parse_status_output(&out.stdout_text())
     }
 
     pub async fn stop(&self, group_name: &str, timeout: Duration) -> Result<(), String> {
-        let out = self
-            .run(stop_args(group_name), timeout)
+        self.run_group_action(group_name, "stop", stop_args(group_name), timeout)
             .await
-            .map_err(|e| format!("`cvd stop` failed for group {group_name}: {e}"))?;
-        if out.success {
-            Ok(())
-        } else {
-            Err(format!(
-                "`cvd stop` failed for group {group_name}: {}",
-                out.failure_summary()
-            ))
-        }
     }
 
     pub async fn remove(&self, group_name: &str, timeout: Duration) -> Result<(), String> {
-        let out = self
-            .run(remove_args(group_name), timeout)
+        self.run_group_action(group_name, "remove", remove_args(group_name), timeout)
             .await
-            .map_err(|e| format!("`cvd remove` failed for group {group_name}: {e}"))?;
-        if out.success {
-            Ok(())
-        } else {
-            Err(format!(
-                "`cvd remove` failed for group {group_name}: {}",
-                out.failure_summary()
-            ))
-        }
     }
 
     pub async fn suspend(&self, group_name: &str, timeout: Duration) -> Result<(), String> {
-        let out = self
-            .run(suspend_args(group_name), timeout)
+        self.run_group_action(group_name, "suspend", suspend_args(group_name), timeout)
             .await
-            .map_err(|e| format!("`cvd suspend` failed for group {group_name}: {e}"))?;
-        if out.success {
-            Ok(())
-        } else {
-            Err(format!(
-                "`cvd suspend` failed for group {group_name}: {}",
-                out.failure_summary()
-            ))
-        }
     }
 
     pub async fn resume(&self, group_name: &str, timeout: Duration) -> Result<(), String> {
-        let out = self
-            .run(resume_args(group_name), timeout)
+        self.run_group_action(group_name, "resume", resume_args(group_name), timeout)
             .await
-            .map_err(|e| format!("`cvd resume` failed for group {group_name}: {e}"))?;
-        if out.success {
-            Ok(())
-        } else {
-            Err(format!(
-                "`cvd resume` failed for group {group_name}: {}",
-                out.failure_summary()
-            ))
-        }
     }
 }
 

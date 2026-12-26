@@ -56,10 +56,7 @@ impl Adb {
         loop {
             let left = remaining(deadline, timeout);
             if left.is_zero() {
-                return Err(format!(
-                    "timed out after {}s waiting for adb device {serial}: {last_err}",
-                    timeout.as_secs()
-                ));
+                return Err(wait_timeout_error(serial, timeout, &last_err));
             }
             match self
                 .run_serial(
@@ -75,10 +72,7 @@ impl Adb {
             }
             let left = remaining(deadline, timeout);
             if left.is_zero() {
-                return Err(format!(
-                    "timed out after {}s waiting for adb device {serial}: {last_err}",
-                    timeout.as_secs()
-                ));
+                return Err(wait_timeout_error(serial, timeout, &last_err));
             }
             tokio::time::sleep(WAIT_FOR_DEVICE_RETRY.min(left)).await;
         }
@@ -120,43 +114,31 @@ impl Adb {
         Ok(self.get_prop(serial, "sys.boot_completed", timeout).await? == "1")
     }
 
-    async fn install_command(
+    async fn run_install(
         &self,
         serial: &str,
-        verb: &str,
-        files: &[&Path],
+        command: &str,
+        apks: &[&Path],
         grant_permissions: bool,
         timeout: Duration,
     ) -> Result<String, String> {
-        let mut args: Vec<String> = vec![if verb.is_empty() {
-            "install".to_string()
-        } else {
-            verb.to_string()
-        }];
-        args.push("-r".to_string());
+        let mut args: Vec<String> = vec![command.to_string(), "-r".to_string()];
         if grant_permissions {
             args.push("-g".to_string());
         }
-        args.extend(files.iter().map(|p| p.to_string_lossy().into_owned()));
-        let label = if verb.is_empty() { "install" } else { "install-multiple" };
+        args.extend(apks.iter().map(|p| p.to_string_lossy().into_owned()));
+        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
 
-        let out = self.run_serial(serial, &args.iter().map(String::as_str).collect::<Vec<_>>(), timeout).await?;
-
-        if out.success && out.stdout_text().contains("Success") {
-            Ok(out.stdout_text().trim().to_string())
+        let out = self.run_serial(serial, &arg_refs, timeout).await?;
+        let stdout = out.stdout_text();
+        if out.success && stdout.contains("Success") {
+            Ok(stdout.trim().to_string())
         } else {
             Err(format!(
-                "`adb {label}` failed for {}: {}; stdout: {}",
-                files
-                    .iter()
-                    .map(|p| p
-                        .file_name()
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| p.display().to_string()))
-                    .collect::<Vec<_>>()
-                    .join(", "),
+                "`adb {command}` failed for {}: {}; stdout: {}",
+                display_apk_names(apks),
                 out.failure_summary(),
-                tail(&out.stdout_text(), 800)
+                tail(&stdout, 800)
             ))
         }
     }
@@ -169,7 +151,7 @@ impl Adb {
         grant_permissions: bool,
         timeout: Duration,
     ) -> Result<String, String> {
-        self.install_command(serial, "", &[apk], grant_permissions, timeout)
+        self.run_install(serial, "install", &[apk], grant_permissions, timeout)
             .await
     }
 
@@ -181,8 +163,14 @@ impl Adb {
         grant_permissions: bool,
         timeout: Duration,
     ) -> Result<String, String> {
-        self.install_command(serial, "install-multiple", apks, grant_permissions, timeout)
-            .await
+        self.run_install(
+            serial,
+            "install-multiple",
+            apks,
+            grant_permissions,
+            timeout,
+        )
+        .await
     }
 
     /// `adb -s <serial> shell pm list packages` -> sorted unique package names.
@@ -227,6 +215,25 @@ impl Adb {
             Err(out.failure_summary())
         }
     }
+}
+
+/// Format the timeout error shared by `wait-for-device` and boot polling callers.
+fn wait_timeout_error(serial: &str, timeout: Duration, last_err: &str) -> String {
+    format!(
+        "timed out after {}s waiting for adb device {serial}: {last_err}",
+        timeout.as_secs()
+    )
+}
+
+fn display_apk_names(apks: &[&Path]) -> String {
+    apks.iter()
+        .map(|path| {
+            path.file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.display().to_string())
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// Parse `pm list packages` output (`package:com.example` per line).
