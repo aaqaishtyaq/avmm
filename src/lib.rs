@@ -20,4 +20,5 @@ pub mod error;
 pub mod gms;
 pub mod manager;
 pub mod prereqs;
+pub mod upload;
 pub mod util;

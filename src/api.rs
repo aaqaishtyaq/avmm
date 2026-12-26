@@ -18,7 +18,7 @@
 //! | GET | `/v1/devices/{id}/gms` | live GMS package readiness (`pm list packages`) + stored install result |
 //! | GET | `/v1/devices/{id}/screenshot` | PNG screenshot via `adb exec-out screencap -p` |
 
-use std::path::{Path as FsPath, PathBuf};
+use std::path::Path as FsPath;
 use std::sync::Arc;
 
 use axum::body::{to_bytes, Body};
@@ -37,6 +37,7 @@ use crate::manager::{
     ApkInstallReport, CreateDeviceRequest, DeviceRecord, DeviceState, ForkDeviceRequest, Manager,
 };
 use crate::prereqs;
+use crate::upload::{parse_bool, UploadPart, UploadStaging};
 use crate::util::{self, TempWorkspace};
 
 const UI_INDEX_HTML: &str = include_str!("../ui/index.html");
@@ -238,49 +239,25 @@ async fn upload_apks(
     ensure_running(&record)?;
 
     let workspace = TempWorkspace::create(&manager.settings.tmp_dir(), "apk").await?;
-    let max_bytes = manager.settings.max_upload_bytes;
-    let mut total_bytes: u64 = 0;
+    let mut staging = UploadStaging::new(
+        workspace.path(),
+        manager.settings.max_upload_bytes,
+        &["apk"],
+    );
     let mut grant_permissions = query.grant_permissions.unwrap_or(true);
-    let mut files: Vec<PathBuf> = Vec::new();
-    let mut index = 0usize;
+    let mut files = Vec::new();
 
-    loop {
-        let mut field = match multipart.next_field().await {
-            Ok(Some(field)) => field,
-            Ok(None) => break,
-            Err(e) => {
-                return Err(ApiError::BadRequest(format!(
-                    "invalid multipart upload: {e}"
-                )))
-            }
-        };
-        let field_name = field.name().unwrap_or("").to_string();
-        let raw_file_name = field.file_name().map(str::to_string);
-
-        match raw_file_name {
-            Some(raw_name) => {
-                let safe_name = sanitize_upload_name(&raw_name, index, &["apk"])?;
-                let dir = workspace.path().join(format!("{index:03}"));
-                tokio::fs::create_dir_all(&dir).await.map_err(|e| {
-                    ApiError::Internal(format!("failed to create upload dir: {e}"))
+    while let Some(part) = staging.next_part(&mut multipart).await? {
+        match part {
+            UploadPart::File(file) => files.push(file.path),
+            UploadPart::Text { name, value } if name == "grant_permissions" => {
+                grant_permissions = parse_bool(&value).ok_or_else(|| {
+                    ApiError::BadRequest(format!(
+                        "grant_permissions must be true or false, got '{value}'"
+                    ))
                 })?;
-                let path = dir.join(&safe_name);
-                stream_field_to_file(&mut field, &path, &mut total_bytes, max_bytes).await?;
-                files.push(path);
-                index += 1;
             }
-            None => {
-                let text = field.text().await.map_err(|e| {
-                    ApiError::BadRequest(format!("invalid multipart field '{field_name}': {e}"))
-                })?;
-                if field_name == "grant_permissions" {
-                    grant_permissions = parse_bool(&text).ok_or_else(|| {
-                        ApiError::BadRequest(format!(
-                            "grant_permissions must be true or false, got '{text}'"
-                        ))
-                    })?;
-                }
-            }
+            UploadPart::Text { .. } => {}
         }
     }
 
@@ -349,40 +326,21 @@ async fn install_gms(
         let mut multipart = Multipart::from_request(request, &())
             .await
             .map_err(|e| ApiError::BadRequest(format!("invalid multipart request: {e}")))?;
-        let max_bytes = manager.settings.max_upload_bytes;
-        let mut total_bytes: u64 = 0;
-        let mut index = 0usize;
+        // Only file parts matter; ignore text fields (e.g. an optional "source" label).
+        let mut staging = UploadStaging::new(
+            workspace.path(),
+            manager.settings.max_upload_bytes,
+            &["zip", "apk"],
+        );
         let mut uploaded = 0usize;
 
-        loop {
-            let mut field = match multipart.next_field().await {
-                Ok(Some(field)) => field,
-                Ok(None) => break,
-                Err(e) => {
-                    return Err(ApiError::BadRequest(format!(
-                        "invalid multipart upload: {e}"
-                    )))
-                }
-            };
-            // Only file parts matter; ignore text fields (e.g. an optional "source" label).
-            let raw_file_name = field.file_name().map(str::to_string);
-
-            let Some(raw_name) = raw_file_name else {
-                let _ = field.text().await;
+        while let Some(part) = staging.next_part(&mut multipart).await? {
+            let UploadPart::File(file) = part else {
                 continue;
             };
-
-            let safe_name = sanitize_upload_name(&raw_name, index, &["zip", "apk"])?;
-            let upload_dir = workspace.path().join("uploads");
-            tokio::fs::create_dir_all(&upload_dir)
-                .await
-                .map_err(|e| ApiError::Internal(format!("failed to create upload dir: {e}")))?;
-            let upload_path = upload_dir.join(format!("{index:03}_{safe_name}"));
-            stream_field_to_file(&mut field, &upload_path, &mut total_bytes, max_bytes).await?;
-
-            if gms::is_zip_path(&upload_path) {
-                let dest = workspace.path().join(format!("zip-{index:03}"));
-                let zip_path = upload_path.clone();
+            if gms::is_zip_path(&file.path) {
+                let dest = workspace.path().join(format!("zip-{:03}", file.index));
+                let zip_path = file.path.clone();
                 let dest_clone = dest.clone();
                 // Extraction is blocking zip/file IO; keep it off the async runtime threads.
                 let count = tokio::task::spawn_blocking(move || {
@@ -392,21 +350,12 @@ async fn install_gms(
                 .map_err(|e| ApiError::Internal(format!("zip extraction task failed: {e}")))??;
                 if count == 0 {
                     return Err(ApiError::BadRequest(format!(
-                        "GMS bundle zip '{safe_name}' contains no .apk files"
+                        "GMS bundle zip '{}' contains no .apk files",
+                        file.file_name
                     )));
                 }
-            } else {
-                // A bare .apk part is part of the bundle already.
-                let bundle_root = workspace.path().join("apks");
-                tokio::fs::create_dir_all(&bundle_root)
-                    .await
-                    .map_err(|e| ApiError::Internal(format!("failed to create bundle dir: {e}")))?;
-                tokio::fs::rename(&upload_path, bundle_root.join(format!("{index:03}_{safe_name}")))
-                    .await
-                    .map_err(|e| ApiError::Internal(format!("failed to stage uploaded APK: {e}")))?;
             }
             uploaded += 1;
-            index += 1;
         }
 
         if uploaded == 0 {
@@ -524,163 +473,28 @@ fn ensure_running(record: &DeviceRecord) -> Result<(), ApiError> {
     Ok(())
 }
 
-fn parse_bool(text: &str) -> Option<bool> {
-    match text.trim().to_ascii_lowercase().as_str() {
-        "true" | "1" | "yes" | "on" => Some(true),
-        "false" | "0" | "no" | "off" => Some(false),
-        _ => None,
-    }
-}
-
-/// Sanitize a client-supplied filename: strip any path components, keep only
-/// `[A-Za-z0-9._+-]`, remove leading dots, require one of `allowed_exts`, and cap length.
-fn sanitize_upload_name(raw: &str, index: usize, allowed_exts: &[&str]) -> Result<String, ApiError> {
-    let unified = raw.replace('\\', "/");
-    let base = unified.rsplit('/').next().unwrap_or("").trim();
-    if base.is_empty() {
-        return Err(ApiError::BadRequest(
-            "upload part has an empty filename".to_string(),
-        ));
-    }
-    let mut name: String = base
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '+') {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    while name.starts_with('.') {
-        name.remove(0);
-    }
-    if name.is_empty() {
-        let ext = allowed_exts.first().copied().unwrap_or("bin");
-        name = format!("upload_{index}.{ext}");
-    }
-
-    let ext = FsPath::new(&name)
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|e| e.to_ascii_lowercase())
-        .unwrap_or_default();
-    if !allowed_exts.iter().any(|allowed| *allowed == ext) {
-        let expected = allowed_exts
-            .iter()
-            .map(|e| format!(".{e}"))
-            .collect::<Vec<_>>()
-            .join(" or ");
-        return Err(ApiError::BadRequest(format!(
-            "unsupported upload filename '{raw}': expected {expected}"
-        )));
-    }
-
-    if name.len() > 120 {
-        let stem_len = name.len() - ext.len() - 1;
-        let stem: String = name[..stem_len].chars().take(120 - ext.len() - 1).collect();
-        name = format!("{stem}.{ext}");
-    }
-    Ok(name)
-}
-
-/// Stream a multipart field to `path`, enforcing the cumulative `max_bytes` limit.
-async fn stream_field_to_file(
-    field: &mut axum::extract::multipart::Field<'_>,
-    path: &FsPath,
-    total_bytes: &mut u64,
-    max_bytes: u64,
-) -> Result<(), ApiError> {
-    use tokio::io::AsyncWriteExt;
-
-    let mut file = tokio::fs::File::create(path)
-        .await
-        .map_err(|e| ApiError::Internal(format!("failed to create {}: {e}", path.display())))?;
-    loop {
-        match field.chunk().await {
-            Ok(Some(chunk)) => {
-                *total_bytes = total_bytes
-                    .checked_add(chunk.len() as u64)
-                    .ok_or_else(|| ApiError::PayloadTooLarge("upload is too large".to_string()))?;
-                if *total_bytes > max_bytes {
-                    return Err(ApiError::PayloadTooLarge(format!(
-                        "upload exceeds the configured limit of {} MiB",
-                        max_bytes / (1024 * 1024)
-                    )));
-                }
-                file.write_all(&chunk).await.map_err(|e| {
-                    ApiError::Internal(format!("failed to write {}: {e}", path.display()))
-                })?;
-            }
-            Ok(None) => break,
-            Err(e) => {
-                return Err(ApiError::BadRequest(format!(
-                    "failed while reading upload: {e}"
-                )))
-            }
-        }
-    }
-    file.flush().await.map_err(|e| {
-        ApiError::Internal(format!("failed to flush {}: {e}", path.display()))
-    })?;
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn sanitize_upload_name_strips_paths_and_requires_ext() {
-        assert_eq!(
-            sanitize_upload_name("base.apk", 0, &["apk"]).unwrap(),
-            "base.apk"
-        );
-        assert_eq!(
-            sanitize_upload_name("../../evil/base.apk", 0, &["apk"]).unwrap(),
-            "base.apk"
-        );
-        assert_eq!(
-            sanitize_upload_name("C:\\Users\\me\\app split (1).APK", 0, &["apk"]).unwrap(),
-            "app_split__1_.APK"
-        );
-        assert_eq!(
-            sanitize_upload_name(".hidden.apk", 0, &["apk"]).unwrap(),
-            "hidden.apk"
-        );
-        assert_eq!(
-            sanitize_upload_name("...", 3, &["apk"]).unwrap(),
-            "upload_3.apk"
-        );
-        assert_eq!(
-            sanitize_upload_name("gapps.zip", 0, &["zip", "apk"]).unwrap(),
-            "gapps.zip"
-        );
-        let long = format!("{}.apk", "a".repeat(300));
-        let safe = sanitize_upload_name(&long, 0, &["apk"]).unwrap();
-        assert!(safe.len() <= 120);
-        assert!(safe.ends_with(".apk"));
-    }
+    fn apk_install_response_maps_report_status() {
+        let report = ApkInstallReport {
+            device_id: "dev".into(),
+            grant_permissions: true,
+            all_ok: true,
+            outcomes: Vec::new(),
+            error: None,
+        };
+        assert_eq!(apk_install_response(report).status(), StatusCode::OK);
 
-    #[test]
-    fn sanitize_upload_name_rejects_wrong_extensions() {
-        for bad in ["base.apk.exe", "notes.txt", "base", "base.apks", ""] {
-            let err = sanitize_upload_name(bad, 0, &["apk"]).unwrap_err();
-            assert!(matches!(err, ApiError::BadRequest(_)), "for '{bad}': {err:?}");
-        }
-        // A .zip is not accepted where only .apk is allowed.
-        assert!(sanitize_upload_name("gapps.zip", 0, &["apk"]).is_err());
-    }
-
-    #[test]
-    fn parse_bool_accepts_common_spellings() {
-        for t in ["true", "TRUE", "1", "yes", "on", " true "] {
-            assert_eq!(parse_bool(t), Some(true), "{t}");
-        }
-        for f in ["false", "False", "0", "no", "off"] {
-            assert_eq!(parse_bool(f), Some(false), "{f}");
-        }
-        assert_eq!(parse_bool("maybe"), None);
-        assert_eq!(parse_bool(""), None);
+        let failed = ApkInstallReport {
+            device_id: "dev".into(),
+            grant_permissions: true,
+            all_ok: false,
+            outcomes: Vec::new(),
+            error: Some("boom".into()),
+        };
+        assert_eq!(apk_install_response(failed).status(), StatusCode::BAD_GATEWAY);
     }
 }
