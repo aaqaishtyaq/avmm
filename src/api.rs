@@ -18,7 +18,7 @@
 //! | GET | `/v1/devices/{id}/gms` | live GMS package readiness (`pm list packages`) + stored install result |
 //! | GET | `/v1/devices/{id}/screenshot` | PNG screenshot via `adb exec-out screencap -p` |
 
-use std::path::Path as FsPath;
+use std::path::{Path as FsPath, PathBuf};
 use std::sync::Arc;
 
 use axum::body::{to_bytes, Body};
@@ -27,7 +27,8 @@ use axum::http::{header, HeaderValue, Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use serde::Deserialize;
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::cuttlefish;
@@ -145,12 +146,7 @@ async fn create_device(
     Json(request): Json<CreateDeviceRequest>,
 ) -> Result<Response, ApiError> {
     let (record, completed) = manager.create_device(request).await?;
-    let status = if completed {
-        StatusCode::CREATED
-    } else {
-        StatusCode::ACCEPTED
-    };
-    Ok((status, Json(record)).into_response())
+    Ok(device_provision_response(record, completed))
 }
 
 async fn list_devices(State(manager): State<Arc<Manager>>) -> Json<Value> {
@@ -199,22 +195,9 @@ async fn fork_device(
     Path(id): Path<String>,
     request: Request,
 ) -> Result<Response, ApiError> {
-    let body = to_bytes(request.into_body(), 64 * 1024)
-        .await
-        .map_err(|e| ApiError::BadRequest(format!("failed to read request body: {e}")))?;
-    let fork_request: ForkDeviceRequest = if body.iter().all(|b| b.is_ascii_whitespace()) {
-        ForkDeviceRequest::default()
-    } else {
-        serde_json::from_slice(&body)
-            .map_err(|e| ApiError::BadRequest(format!("invalid JSON body: {e}")))?
-    };
+    let fork_request: ForkDeviceRequest = optional_json(request, 64 * 1024).await?;
     let (record, completed) = manager.fork_device(&id, fork_request).await?;
-    let status = if completed {
-        StatusCode::CREATED
-    } else {
-        StatusCode::ACCEPTED
-    };
-    Ok((status, Json(record)).into_response())
+    Ok(device_provision_response(record, completed))
 }
 
 // ---------------------------------------------------------------------------
@@ -274,12 +257,7 @@ async fn upload_apks(
 }
 
 fn apk_install_response(report: ApkInstallReport) -> Response {
-    let status = if report.all_ok {
-        StatusCode::OK
-    } else {
-        StatusCode::BAD_GATEWAY
-    };
-    (status, Json(report)).into_response()
+    install_response(report.all_ok, report)
 }
 
 // ---------------------------------------------------------------------------
@@ -309,114 +287,115 @@ async fn install_gms(
     Query(query): Query<GmsQuery>,
     request: Request,
 ) -> Result<Response, ApiError> {
-    let is_multipart = request
-        .headers()
-        .get(header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .map(|v| v.to_ascii_lowercase().starts_with("multipart/form-data"))
-        .unwrap_or(false);
-
-    if is_multipart {
-        let record = manager
-            .get(&id)
-            .await
-            .ok_or_else(|| ApiError::not_found(&id))?;
-        record.require_running()?;
-
-        let workspace = TempWorkspace::create(&manager.settings.tmp_dir(), "gms-upload").await?;
-        let mut multipart = Multipart::from_request(request, &())
-            .await
-            .map_err(|e| ApiError::BadRequest(format!("invalid multipart request: {e}")))?;
-        // Only file parts matter; ignore text fields (e.g. an optional "source" label).
-        let mut staging = UploadStaging::new(
-            workspace.path(),
-            manager.settings.max_upload_bytes,
-            &["zip", "apk"],
-        );
-        let mut uploaded = 0usize;
-
-        while let Some(part) = staging.next_part(&mut multipart).await? {
-            let UploadPart::File(file) = part else {
-                continue;
-            };
-            if gms::is_zip_path(&file.path) {
-                let dest = workspace.path().join(format!("zip-{:03}", file.index));
-                let zip_path = file.path.clone();
-                let dest_clone = dest.clone();
-                // Extraction is blocking zip/file IO; keep it off the async runtime threads.
-                let count = tokio::task::spawn_blocking(move || {
-                    gms::extract_gapps_zip(&zip_path, &dest_clone, gms::MAX_EXTRACTED_APK_BYTES)
-                })
-                .await
-                .map_err(|e| ApiError::Internal(format!("zip extraction task failed: {e}")))??;
-                if count == 0 {
-                    return Err(ApiError::BadRequest(format!(
-                        "GMS bundle zip '{}' contains no .apk files",
-                        file.file_name
-                    )));
-                }
-            }
-            uploaded += 1;
-        }
-
-        if uploaded == 0 {
-            return Err(ApiError::BadRequest(
-                "no GMS bundle files in multipart request (send .zip or .apk parts with filenames)"
-                    .to_string(),
-            ));
-        }
-
-        let response = manager
-            .install_gms_from_dir(&id, workspace.path(), "upload".to_string())
-            .await?;
+    if is_multipart_request(&request) {
+        let response = upload_gms_bundle(&manager, &id, request).await?;
         return Ok(gms_install_response(response));
     }
 
-    // Non-multipart: optional JSON body, query parameter, then server default.
-    let body = to_bytes(request.into_body(), 1024 * 1024)
-        .await
-        .map_err(|e| ApiError::BadRequest(format!("failed to read request body: {e}")))?;
-    let json_path = if body.iter().any(|b| !b.is_ascii_whitespace()) {
-        let parsed: GmsJsonBody = serde_json::from_slice(&body)
-            .map_err(|e| ApiError::BadRequest(format!("invalid JSON body: {e}")))?;
-        parsed.bundle_path
-    } else {
-        None
-    };
-
-    let requested = json_path
-        .or(query.bundle_path)
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-
-    let (bundle_path, source) = match requested {
-        Some(raw) => {
-            let path = util::absolutize(FsPath::new(&raw));
-            let source = format!("path:{}", path.display());
-            (path, source)
-        }
-        None => match &manager.settings.gms_bundle {
-            Some(path) => (path.clone(), format!("path:{}", path.display())),
-            None => {
-                return Err(ApiError::BadRequest(
-                    "no GMS bundle specified: upload a .zip/.apk with multipart/form-data, pass ?bundle_path=<server-local dir or .zip> (or JSON {\"bundle_path\": ...}), or start the server with --gms-bundle"
-                        .to_string(),
-                ))
-            }
-        },
-    };
-
+    let (bundle_path, source) = resolve_gms_request(&manager, query, request).await?;
     let response = manager.install_gms_from_path(&id, &bundle_path, source).await?;
     Ok(gms_install_response(response))
 }
 
+fn is_multipart_request(request: &Request) -> bool {
+    request
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.to_ascii_lowercase().starts_with("multipart/form-data"))
+        .unwrap_or(false)
+}
+
+/// Stream a multipart GMS upload into a temporary workspace, extracting any `.zip`
+/// parts into sibling directories, then install everything from that workspace.
+async fn upload_gms_bundle(
+    manager: &Manager,
+    id: &str,
+    request: Request,
+) -> Result<gms::GmsInstallResponse, ApiError> {
+    let record = manager.get(id).await.ok_or_else(|| ApiError::not_found(id))?;
+    record.require_running()?;
+
+    let workspace = TempWorkspace::create(&manager.settings.tmp_dir(), "gms-upload").await?;
+    let mut multipart = Multipart::from_request(request, &())
+        .await
+        .map_err(|e| ApiError::BadRequest(format!("invalid multipart request: {e}")))?;
+    // Only file parts matter; ignore text fields (e.g. an optional "source" label).
+    let mut staging = UploadStaging::new(
+        workspace.path(),
+        manager.settings.max_upload_bytes,
+        &["zip", "apk"],
+    );
+    let mut uploaded = 0usize;
+
+    while let Some(part) = staging.next_part(&mut multipart).await? {
+        let UploadPart::File(file) = part else {
+            continue;
+        };
+        if gms::is_zip_path(&file.path) {
+            let dest = workspace.path().join(format!("zip-{:03}", file.index));
+            let zip_path = file.path.clone();
+            let dest_clone = dest.clone();
+            // Extraction is blocking zip/file IO; keep it off the async runtime threads.
+            let count = tokio::task::spawn_blocking(move || {
+                gms::extract_gapps_zip(&zip_path, &dest_clone, gms::MAX_EXTRACTED_APK_BYTES)
+            })
+            .await
+            .map_err(|e| ApiError::Internal(format!("zip extraction task failed: {e}")))??;
+            if count == 0 {
+                return Err(ApiError::BadRequest(format!(
+                    "GMS bundle zip '{}' contains no .apk files",
+                    file.file_name
+                )));
+            }
+        }
+        uploaded += 1;
+    }
+
+    if uploaded == 0 {
+        return Err(ApiError::BadRequest(
+            "no GMS bundle files in multipart request (send .zip or .apk parts with filenames)"
+                .to_string(),
+        ));
+    }
+
+    manager
+        .install_gms_from_dir(id, workspace.path(), "upload".to_string())
+        .await
+}
+
+/// Resolve the GMS bundle path for non-multipart requests: optional JSON body, then
+/// query parameter, then the server default.
+async fn resolve_gms_request(
+    manager: &Manager,
+    query: GmsQuery,
+    request: Request,
+) -> Result<(PathBuf, String), ApiError> {
+    let parsed: GmsJsonBody = optional_json(request, 1024 * 1024).await?;
+    let requested = parsed
+        .bundle_path
+        .or(query.bundle_path)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    match requested {
+        Some(raw) => {
+            let path = util::absolutize(FsPath::new(&raw));
+            let source = format!("path:{}", path.display());
+            Ok((path, source))
+        }
+        None => match &manager.settings.gms_bundle {
+            Some(path) => Ok((path.clone(), format!("path:{}", path.display()))),
+            None => Err(ApiError::BadRequest(
+                "no GMS bundle specified: upload a .zip/.apk with multipart/form-data, pass ?bundle_path=<server-local dir or .zip> (or JSON {\"bundle_path\": ...}), or start the server with --gms-bundle"
+                    .to_string(),
+            )),
+        },
+    }
+}
+
 fn gms_install_response(response: gms::GmsInstallResponse) -> Response {
-    let status = if response.status.installed {
-        StatusCode::OK
-    } else {
-        StatusCode::BAD_GATEWAY
-    };
-    (status, Json(response)).into_response()
+    install_response(response.status.installed, response)
 }
 
 async fn get_gms(
@@ -445,6 +424,45 @@ async fn screenshot(
         .headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     Ok(response)
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+/// Parse an optional JSON request body, returning `T::default()` when it is empty.
+async fn optional_json<T>(request: Request, limit: usize) -> Result<T, ApiError>
+where
+    T: DeserializeOwned + Default,
+{
+    let body = to_bytes(request.into_body(), limit)
+        .await
+        .map_err(|e| ApiError::BadRequest(format!("failed to read request body: {e}")))?;
+    if body.iter().all(|b| b.is_ascii_whitespace()) {
+        return Ok(T::default());
+    }
+    serde_json::from_slice(&body)
+        .map_err(|e| ApiError::BadRequest(format!("invalid JSON body: {e}")))
+}
+
+/// `201 Created` when provisioning completed inline, `202 Accepted` when it continues
+/// in the background (`"wait": false`).
+fn device_provision_response(record: DeviceRecord, completed: bool) -> Response {
+    let status = if completed {
+        StatusCode::CREATED
+    } else {
+        StatusCode::ACCEPTED
+    };
+    (status, Json(record)).into_response()
+}
+
+fn install_response<T: Serialize>(ok: bool, payload: T) -> Response {
+    let status = if ok {
+        StatusCode::OK
+    } else {
+        StatusCode::BAD_GATEWAY
+    };
+    (status, Json(payload)).into_response()
 }
 
 #[cfg(test)]
