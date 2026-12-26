@@ -19,25 +19,22 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, RwLock};
 
 use crate::adb::Adb;
-use crate::apk;
 use crate::config::Settings;
-use crate::cuttlefish::{self, Cvd, CvdCreateSpec};
+use crate::cuttlefish::{self, Cvd};
 use crate::device::{
     gms_bundle_from_request, gms_bundle_from_source, normalize_name, resolve_gpu_mode,
-    validate_cpus, validate_gpu_mode, validate_memory_mb, ApkInstallReport, CreateDeviceRequest,
-    CustomPaths, DeleteReport, DeviceRecord, DeviceState, ForkDeviceRequest, Timings,
+    validate_cpus, validate_gpu_mode, validate_memory_mb, CreateDeviceRequest, CustomPaths,
+    DeleteReport, DeviceRecord, DeviceState, ForkDeviceRequest, Timings,
 };
 use crate::error::ApiError;
-use crate::gms::{self, GmsInstallResponse, GmsLiveStatus, GmsStatus, InstallOutcome};
-use crate::util::{self, TempWorkspace};
+use crate::util;
 
-/// Marker file written into an artifacts directory after a successful `cvd fetch`.
-pub const FETCH_MARKER_FILE: &str = ".avmm-fetch.json";
+mod install;
+mod provision;
+
+pub use provision::FETCH_MARKER_FILE;
+
 const STATE_VERSION: u32 = 1;
-const STATUS_POLL_INTERVAL: Duration = Duration::from_secs(1);
-const BOOT_POLL_INTERVAL: Duration = Duration::from_secs(2);
-/// Per-call timeout for lightweight adb/cvd queries (status, getprop, wait-for-device).
-const QUICK_COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Serialize, Deserialize)]
 struct PersistedState {
@@ -45,12 +42,6 @@ struct PersistedState {
     version: u32,
     #[serde(default)]
     devices: Vec<DeviceRecord>,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-struct FetchMarker {
-    build: String,
-    fetched_at: String,
 }
 
 /// Internal, fully validated description of a device to provision.
@@ -206,6 +197,14 @@ impl Manager {
                 .then_with(|| a.id.cmp(&b.id))
         });
         devices
+    }
+
+    /// Fetch a device record and verify it is `running` with an ADB serial.
+    async fn running_serial(&self, id: &str) -> Result<String, ApiError> {
+        self.get(id)
+            .await
+            .ok_or_else(|| ApiError::not_found(id))?
+            .require_running()
     }
 
     async fn fetch_lock(&self, artifacts_dir: &Path) -> Arc<Mutex<()>> {
@@ -559,261 +558,6 @@ impl Manager {
         self.get(id).await.ok_or_else(|| ApiError::not_found(id))
     }
 
-    /// Run provisioning and, on failure, mark the device `failed` and clean up any
-    /// Cuttlefish group that was created.
-    async fn run_provision(
-        self: &Arc<Self>,
-        id: &str,
-        spec: &ProvisionSpec,
-        t0: Instant,
-    ) -> Result<(), ApiError> {
-        match self.provision_inner(id, spec, t0).await {
-            Ok(()) => Ok(()),
-            Err(err) => {
-                let message = err.message();
-                tracing::error!(
-                    device = id,
-                    group = %spec.group_name,
-                    error = %message,
-                    "device provisioning failed"
-                );
-                let mut needs_cleanup = false;
-                let updated = self
-                    .mutate(id, |record| {
-                        if record.state != DeviceState::Running {
-                            record.state = DeviceState::Failed;
-                            record.error = Some(message.clone());
-                            needs_cleanup = record.group_created;
-                        }
-                    })
-                    .await;
-                if updated && needs_cleanup {
-                    match self
-                        .cvd
-                        .remove(&spec.group_name, self.settings.command_timeout)
-                        .await
-                    {
-                        Ok(()) => {
-                            self.mutate(id, |record| record.group_created = false)
-                                .await;
-                        }
-                        Err(e) => tracing::warn!(
-                            device = id,
-                            error = %e,
-                            "failed to remove Cuttlefish group of failed device; DELETE the device to retry"
-                        ),
-                    }
-                }
-                Err(err)
-            }
-        }
-    }
-
-    async fn provision_inner(
-        &self,
-        id: &str,
-        spec: &ProvisionSpec,
-        t0: Instant,
-    ) -> Result<(), ApiError> {
-        // ---------------- Phase 1: artifacts (cvd fetch or custom paths) ----------------
-        let (host_path, product_path, fetch_ms) = match &spec.custom_paths {
-            Some(CustomPaths { host, product }) => (host.clone(), product.clone(), None),
-            None => {
-                let fetch_start = Instant::now();
-                let lock = self.fetch_lock(&spec.artifacts_dir).await;
-                let _fetch_guard = lock.lock().await;
-                if spec.refresh || !fetch_marker_matches(&spec.artifacts_dir, &spec.build) {
-                    let marker_path = spec.artifacts_dir.join(FETCH_MARKER_FILE);
-                    // Drop the marker first so a failed refresh never looks like a cache hit.
-                    let _ = std::fs::remove_file(&marker_path);
-                    tracing::info!(
-                        device = id,
-                        build = %spec.build,
-                        dir = %spec.artifacts_dir.display(),
-                        "fetching Cuttlefish build with `cvd fetch` (this downloads a multi-GB image)"
-                    );
-                    self.cvd
-                        .fetch(&spec.build, &spec.artifacts_dir, self.settings.fetch_timeout)
-                        .await
-                        .map_err(ApiError::Upstream)?;
-                    let marker = FetchMarker {
-                        build: spec.build.clone(),
-                        fetched_at: util::now_rfc3339(),
-                    };
-                    let bytes = serde_json::to_vec_pretty(&marker)
-                        .map_err(|e| ApiError::Internal(e.to_string()))?;
-                    std::fs::write(&marker_path, bytes).map_err(|e| {
-                        ApiError::Internal(format!(
-                            "failed to write fetch marker {}: {e}",
-                            marker_path.display()
-                        ))
-                    })?;
-                }
-                drop(_fetch_guard);
-                let (host, product) = cuttlefish::resolve_cvd_paths(&spec.artifacts_dir);
-                (host, product, Some(util::elapsed_ms(fetch_start)))
-            }
-        };
-        if !self.record_exists(id).await {
-            return Ok(());
-        }
-        let still = self
-            .mutate(id, |record| {
-                record.host_path = Some(util::path_string(&host_path));
-                record.product_path = Some(util::path_string(&product_path));
-                record.timings.fetch_ms = fetch_ms;
-            })
-            .await;
-        if !still {
-            return Ok(());
-        }
-
-        // ---------------- Phase 2: cvd create ----------------
-        let create_start = Instant::now();
-        let create_spec = CvdCreateSpec {
-            host_path,
-            product_path,
-            cpus: spec.cpus,
-            memory_mb: spec.memory_mb,
-            gpu_mode: spec.gpu_mode.clone(),
-            snapshot_compatible: spec.snapshot_compatible,
-        };
-        tracing::info!(
-            device = id,
-            group = %spec.group_name,
-            "creating Cuttlefish device with `cvd create`"
-        );
-        self.cvd
-            .create(&spec.group_name, &create_spec, self.settings.launch_timeout)
-            .await
-            .map_err(ApiError::Upstream)?;
-        let create_ms = util::elapsed_ms(create_start);
-        let still = self
-            .mutate(id, |record| {
-                record.group_created = true;
-                record.timings.create_ms = Some(create_ms);
-            })
-            .await;
-        if !still {
-            // The device was deleted while `cvd create` was in flight: don't leak the group.
-            let _ = self
-                .cvd
-                .remove(&spec.group_name, self.settings.command_timeout)
-                .await;
-            return Ok(());
-        }
-
-        // ---------------- Phase 3: wait for ADB serial + Android boot ----------------
-        let boot_start = Instant::now();
-        let boot_deadline = boot_start + self.settings.boot_timeout;
-        let status_timeout = QUICK_COMMAND_TIMEOUT.min(self.settings.command_timeout);
-
-        let serial = loop {
-            if !self.record_exists(id).await {
-                return Ok(());
-            }
-            match self.cvd.status(&spec.group_name, status_timeout).await {
-                Ok(entries) => {
-                    if let Some(serial) = cuttlefish::adb_serial_from_entries(&entries) {
-                        break serial;
-                    }
-                    tracing::debug!(device = id, "`cvd status` has no adb_serial yet");
-                }
-                Err(e) => tracing::debug!(device = id, error = %e, "`cvd status` not ready yet"),
-            }
-            let left = util::remaining(boot_deadline, self.settings.boot_timeout);
-            if left.is_zero() {
-                return Err(ApiError::Upstream(format!(
-                    "timed out after {}s waiting for `cvd status` to report an ADB serial for group {}",
-                    self.settings.boot_timeout.as_secs(),
-                    spec.group_name
-                )));
-            }
-            tokio::time::sleep(STATUS_POLL_INTERVAL.min(left)).await;
-        };
-
-        if !self
-            .mutate(id, |record| record.adb_serial = Some(serial.clone()))
-            .await
-        {
-            return Ok(());
-        }
-        tracing::info!(device = id, serial = %serial, "ADB serial assigned; waiting for Android to boot");
-
-        self.adb
-            .wait_for_device(
-                &serial,
-                util::remaining(boot_deadline, self.settings.boot_timeout),
-            )
-            .await
-            .map_err(ApiError::Upstream)?;
-
-        loop {
-            if !self.record_exists(id).await {
-                return Ok(());
-            }
-            let left = util::remaining(boot_deadline, self.settings.boot_timeout);
-            if left.is_zero() {
-                return Err(ApiError::Upstream(format!(
-                    "timed out after {}s waiting for sys.boot_completed=1 on {serial}",
-                    self.settings.boot_timeout.as_secs()
-                )));
-            }
-            match self
-                .adb
-                .is_boot_completed(&serial, QUICK_COMMAND_TIMEOUT.min(left))
-                .await
-            {
-                Ok(true) => break,
-                Ok(false) => {
-                    tracing::debug!(device = id, "Android still booting (sys.boot_completed != 1)")
-                }
-                Err(e) => {
-                    tracing::debug!(device = id, error = %e, "boot completion check failed; retrying")
-                }
-            }
-            let left = util::remaining(boot_deadline, self.settings.boot_timeout);
-            if !left.is_zero() {
-                tokio::time::sleep(BOOT_POLL_INTERVAL.min(left)).await;
-            }
-        }
-
-        let boot_ms = util::elapsed_ms(boot_start);
-        let total_ms = util::elapsed_ms(t0);
-        let still = self
-            .mutate(id, |record| {
-                record.boot_completed = true;
-                record.state = DeviceState::Running;
-                record.ready_at = Some(util::now_rfc3339());
-                record.timings.boot_ms = Some(boot_ms);
-                record.timings.total_ms = Some(total_ms);
-                record.error = None;
-            })
-            .await;
-        if !still {
-            return Ok(());
-        }
-        tracing::info!(device = id, serial = %serial, boot_ms, total_ms, "Android device is running");
-
-        // ---------------- Phase 4: optional GMS bundle from the create request ----------------
-        if let Some(bundle) = &spec.gms_bundle {
-            let source = format!("path:{}", bundle.display());
-            // Reuse the same code path as POST /v1/devices/{id}/gms so state is persisted
-            // identically. A GMS failure does not fail the already-running device.
-            if let Err(e) = self.install_gms_from_path(id, bundle, source.clone()).await {
-                let message = e.message();
-                tracing::warn!(device = id, error = %message, "GMS bundle provisioning failed; device remains running");
-                if !matches!(e, ApiError::NotFound(_)) {
-                    self.mutate(id, |record| {
-                        record.gms = Some(GmsStatus::failed(source.clone(), message.clone()));
-                    })
-                    .await;
-                }
-            }
-        }
-        Ok(())
-    }
-
     // ------------------------------------------------------------------
     // Delete
     // ------------------------------------------------------------------
@@ -856,262 +600,11 @@ impl Manager {
     }
 
     // ------------------------------------------------------------------
-    // APK sideloading
-    // ------------------------------------------------------------------
-
-    /// Install one or more uploaded APK files on a running device. Files are grouped by
-    /// manifest package; a package with several files (split APKs) is installed with
-    /// `adb install-multiple`, single APKs with `adb install`.
-    pub async fn install_apks(
-        &self,
-        id: &str,
-        files: Vec<PathBuf>,
-        grant_permissions: bool,
-    ) -> Result<ApkInstallReport, ApiError> {
-        if files.is_empty() {
-            return Err(ApiError::BadRequest(
-                "no APK files were uploaded (use multipart form field 'file')".to_string(),
-            ));
-        }
-        let record = self.get(id).await.ok_or_else(|| ApiError::not_found(id))?;
-        record.require_running()?;
-
-        let lock = self.device_lock(id).await;
-        let _guard = lock.lock().await;
-        let record = self.get(id).await.ok_or_else(|| ApiError::not_found(id))?;
-        let serial = record.require_running()?;
-
-        let groups = apk::group_apks(&files);
-        let outcomes = self
-            .run_install_groups(&serial, &groups, grant_permissions)
-            .await;
-        let all_ok = outcomes.iter().all(|outcome| outcome.success);
-        let error = outcomes.iter().find(|o| !o.success).map(|o| {
-            format!(
-                "failed to install {}: {}",
-                o.package.as_deref().unwrap_or("<unknown package>"),
-                o.output
-            )
-        });
-        Ok(ApkInstallReport {
-            device_id: id.to_string(),
-            grant_permissions,
-            all_ok,
-            outcomes,
-            error,
-        })
-    }
-
-    async fn run_install_groups(
-        &self,
-        serial: &str,
-        groups: &[apk::InstallGroup],
-        grant_permissions: bool,
-    ) -> Vec<InstallOutcome> {
-        let mut outcomes = Vec::with_capacity(groups.len());
-        for group in groups {
-            let single = group.files.len() == 1;
-            let method = if single { "install" } else { "install-multiple" };
-            let result = if single {
-                self.adb
-                    .install(
-                        serial,
-                        &group.files[0],
-                        grant_permissions,
-                        self.settings.command_timeout,
-                    )
-                    .await
-            } else {
-                let refs: Vec<&Path> = group.files.iter().map(PathBuf::as_path).collect();
-                self.adb
-                    .install_multiple(serial, &refs, grant_permissions, self.settings.command_timeout)
-                    .await
-            };
-            let (success, output) = match result {
-                Ok(out) => (true, out),
-                Err(e) => (false, e),
-            };
-            tracing::info!(
-                serial,
-                package = group.package.as_deref().unwrap_or("<unknown>"),
-                method,
-                success,
-                "APK install finished"
-            );
-            outcomes.push(InstallOutcome {
-                package: group.package.clone(),
-                files: group
-                    .files
-                    .iter()
-                    .map(|p| {
-                        p.file_name()
-                            .map(|n| n.to_string_lossy().into_owned())
-                            .unwrap_or_else(|| util::path_string(p))
-                    })
-                    .collect(),
-                method: method.to_string(),
-                success,
-                output,
-            });
-        }
-        outcomes
-    }
-
-    // ------------------------------------------------------------------
-    // GMS bundle provisioning + status
-    // ------------------------------------------------------------------
-
-    /// Install a GMS bundle from a server-local directory or `.zip` file. Zips are
-    /// extracted to a temporary workspace first (only `.apk` entries; safe paths).
-    pub async fn install_gms_from_path(
-        &self,
-        id: &str,
-        bundle_path: &Path,
-        source: String,
-    ) -> Result<GmsInstallResponse, ApiError> {
-        let record = self.get(id).await.ok_or_else(|| ApiError::not_found(id))?;
-        record.require_running()?;
-
-        let meta = std::fs::metadata(bundle_path).map_err(|e| {
-            ApiError::BadRequest(format!(
-                "GMS bundle '{}' is not accessible: {e}",
-                bundle_path.display()
-            ))
-        })?;
-        if meta.is_dir() {
-            self.install_gms_from_dir(id, bundle_path, source).await
-        } else if meta.is_file() && gms::is_zip_path(bundle_path) {
-            let workspace = TempWorkspace::create(&self.settings.tmp_dir(), "gms").await?;
-            gms::extract_gapps_zip(
-                bundle_path,
-                workspace.path(),
-                gms::MAX_EXTRACTED_APK_BYTES,
-            )?;
-            self.install_gms_from_dir(id, workspace.path(), source).await
-        } else {
-            Err(ApiError::BadRequest(format!(
-                "GMS bundle '{}' must be a directory or a .zip file",
-                bundle_path.display()
-            )))
-        }
-    }
-
-    /// Extract APKs from `bundle_dir`, order GMS core -> GSF -> Play Store first, install
-    /// them (granting runtime permissions), then query `pm list packages` for readiness.
-    pub async fn install_gms_from_dir(
-        &self,
-        id: &str,
-        bundle_dir: &Path,
-        source: String,
-    ) -> Result<GmsInstallResponse, ApiError> {
-        let record = self.get(id).await.ok_or_else(|| ApiError::not_found(id))?;
-        record.require_running()?;
-
-        let lock = self.device_lock(id).await;
-        let _guard = lock.lock().await;
-        let record = self.get(id).await.ok_or_else(|| ApiError::not_found(id))?;
-        let serial = record.require_running()?;
-
-        let apks = gms::collect_apk_files(bundle_dir);
-        if apks.is_empty() {
-            return Err(ApiError::BadRequest(format!(
-                "no .apk files found in GMS bundle at {}",
-                bundle_dir.display()
-            )));
-        }
-        let mut groups = apk::group_apks(&apks);
-        gms::sort_groups_for_gms(&mut groups);
-
-        tracing::info!(
-            device = id,
-            apk_files = apks.len(),
-            packages = groups.len(),
-            "installing GMS bundle"
-        );
-        let outcomes = self.run_install_groups(&serial, &groups, true).await;
-        let installed = outcomes.iter().all(|o| o.success);
-        let error = outcomes.iter().find(|o| !o.success).map(|o| {
-            format!(
-                "failed to install {}: {}",
-                o.package.as_deref().unwrap_or("<unknown package>"),
-                o.output
-            )
-        });
-
-        let mut status = GmsStatus {
-            installed,
-            ready: false,
-            source: Some(source),
-            updated_at: util::now_rfc3339(),
-            expected_packages: gms::expected_packages(),
-            detected_packages: Vec::new(),
-            missing_packages: gms::expected_packages(),
-            outcomes,
-            error,
-            note: gms::GMS_NOTE.to_string(),
-        };
-
-        match self
-            .adb
-            .list_packages(&serial, self.settings.command_timeout)
-            .await
-        {
-            Ok(packages) => {
-                let (detected, missing) = gms::evaluate_expected(&packages);
-                status.detected_packages = detected;
-                status.ready = missing.is_empty();
-                status.missing_packages = missing;
-            }
-            Err(e) => {
-                tracing::warn!(device = id, error = %e, "could not query packages after GMS install")
-            }
-        }
-
-        self.mutate(id, |record| record.gms = Some(status.clone()))
-            .await;
-        Ok(GmsInstallResponse {
-            device_id: id.to_string(),
-            status,
-        })
-    }
-
-    /// Live GMS readiness check (`pm list packages`), plus the last stored install result.
-    pub async fn gms_status(&self, id: &str) -> Result<GmsLiveStatus, ApiError> {
-        let record = self.get(id).await.ok_or_else(|| ApiError::not_found(id))?;
-        record.require_running()?;
-
-        let lock = self.device_lock(id).await;
-        let _guard = lock.lock().await;
-        let record = self.get(id).await.ok_or_else(|| ApiError::not_found(id))?;
-        let serial = record.require_running()?;
-
-        let packages = self
-            .adb
-            .list_packages(&serial, self.settings.command_timeout)
-            .await
-            .map_err(|e| {
-                ApiError::Upstream(format!("failed to list packages on device '{id}': {e}"))
-            })?;
-        let (detected, missing) = gms::evaluate_expected(&packages);
-        Ok(GmsLiveStatus {
-            device_id: id.to_string(),
-            ready: missing.is_empty(),
-            expected_packages: gms::expected_packages(),
-            detected_packages: detected,
-            missing_packages: missing,
-            total_packages_on_device: packages.len(),
-            stored: record.gms.clone(),
-            note: gms::GMS_NOTE.to_string(),
-        })
-    }
-
-    // ------------------------------------------------------------------
     // Screenshot
     // ------------------------------------------------------------------
 
     pub async fn screenshot(&self, id: &str, timeout: Duration) -> Result<Vec<u8>, ApiError> {
-        let record = self.get(id).await.ok_or_else(|| ApiError::not_found(id))?;
-        let serial = record.require_running()?;
+        let serial = self.running_serial(id).await?;
         self.adb
             .screenshot(&serial, timeout)
             .await
@@ -1132,16 +625,6 @@ fn default_fork_name(source: &DeviceRecord) -> String {
     let max_base = 120usize.saturating_sub(suffix.chars().count());
     let base: String = base.trim().chars().take(max_base).collect();
     format!("{base}{suffix}")
-}
-
-fn fetch_marker_matches(artifacts_dir: &Path, build: &str) -> bool {
-    let Ok(text) = std::fs::read_to_string(artifacts_dir.join(FETCH_MARKER_FILE)) else {
-        return false;
-    };
-    match serde_json::from_str::<FetchMarker>(&text) {
-        Ok(marker) => marker.build == build,
-        Err(_) => false,
-    }
 }
 
 #[cfg(test)]
@@ -1182,20 +665,5 @@ mod tests {
         let long = default_fork_name(&record);
         assert_eq!(long.chars().count(), 120);
         assert!(long.ends_with(" fork"));
-    }
-
-    #[test]
-    fn fetch_marker_requires_match() {
-        let dir = tempfile::tempdir().unwrap();
-        assert!(!fetch_marker_matches(dir.path(), "branch/target"));
-        std::fs::write(
-            dir.path().join(FETCH_MARKER_FILE),
-            r#"{"build":"branch/target","fetched_at":"now"}"#,
-        )
-        .unwrap();
-        assert!(fetch_marker_matches(dir.path(), "branch/target"));
-        assert!(!fetch_marker_matches(dir.path(), "branch/other"));
-        std::fs::write(dir.path().join(FETCH_MARKER_FILE), "not json").unwrap();
-        assert!(!fetch_marker_matches(dir.path(), "branch/target"));
     }
 }
