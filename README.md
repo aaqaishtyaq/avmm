@@ -29,7 +29,7 @@ POST /v1/devices
       │
       ▼
 ┌──────────────────────────────────────────────────────────────────┐
-│ Manager (src/manager.rs)                                         │
+│ Manager (src/manager/)                                           │
 │                                                                  │
 │ 1. cvd fetch --default_build=<build> --target_directory=<cache>  │
 │    (cached per build with a `.avmm-fetch.json` marker;           │
@@ -487,11 +487,13 @@ All GMS installs are persisted in `state.json` as part of the device record.
 cargo test
 ```
 
-- **49 unit tests** cover `cvd` argument construction (including suspend/resume selectors)
+- **57 unit tests** cover `cvd` argument construction (including suspend/resume selectors)
   and `status --print` parsing (including log-prefixed and array/object output), ADB serial
   normalization, the binary AXML manifest parser, APK split grouping, GMS zip extraction
-  safety and ordering, uploaded-filename sanitization, prerequisite reporting, paused-device
-  guards, fork naming, command timeouts and state persistence.
+  safety and ordering, uploaded-filename sanitization and multipart staging, device
+  create/fork validation (GPU/snapshot rules, resource bounds, custom paths, GMS bundles),
+  prerequisite reporting, paused-device guards, fork naming, install-result summaries,
+  command timeouts and state persistence.
 - **8 end-to-end tests** (`tests/fake_e2e.rs`) start the real HTTP router with a `Manager` on
   an ephemeral port and point `--cvd-bin`/`--adb-bin` at fake shell scripts that simulate
   `cvd` fetch/create/status/stop/remove/suspend/resume and `adb` wait/getprop/pm/install/
@@ -522,9 +524,13 @@ as expected for the selected build and GPU mode.
 | `src/cuttlefish.rs` | `cvd` validations, argument builders (incl. suspend/resume), status parsing, `Cvd` runner |
 | `src/adb.rs` | ADB commands (wait, getprop, install, list packages, screenshot) |
 | `src/apk.rs` | Binary `AndroidManifest.xml` parser and APK install grouping |
-| `src/gms.rs` | GMS constants, GApps zip extraction, install ordering, readiness types |
-| `src/manager.rs` | Device lifecycle (create/pause/resume/fork/delete), locking, state persistence |
-| `src/api.rs` | Axum HTTP handlers, embedded UI assets, multipart streaming, input sanitization |
+| `src/device.rs` | Persisted device model, API request/report shapes, shared validation and running guards |
+| `src/gms.rs` | GMS package constants, GApps zip extraction, install ordering, readiness types |
+| `src/upload.rs` | Reusable multipart upload staging: size budget, streaming to disk, filename sanitization |
+| `src/manager/mod.rs` | Device lifecycle (create/pause/resume/fork/delete), locking, state persistence |
+| `src/manager/provision.rs` | Provisioning phases: artifact cache/fetch, `cvd create`, ADB serial, boot, optional GMS |
+| `src/manager/install.rs` | APK sideloading and GMS bundle install batches, install summary, readiness |
+| `src/api.rs` | Axum HTTP handlers, embedded UI assets, JSON/multipart request parsing |
 | `src/prereqs.rs` | `doctor` / `/v1/prereqs` host checks |
 | `src/command.rs` | Subprocess runner with timeouts and captured output |
 | `src/error.rs` | API error variants mapped to HTTP statuses and JSON envelopes |
