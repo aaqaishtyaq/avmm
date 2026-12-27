@@ -4,6 +4,7 @@ use std::time::Duration;
 use clap::{Args, Parser, Subcommand};
 
 use crate::cuttlefish;
+use crate::host::HostPolicy;
 use crate::util::build_dir_name;
 
 pub const DEFAULT_LISTEN: &str = "127.0.0.1:8787";
@@ -173,6 +174,8 @@ pub struct Settings {
     pub command_timeout: Duration,
     pub max_upload_bytes: u64,
     pub gms_bundle: Option<PathBuf>,
+    /// Production always uses `LinuxOnly`; tests opt into `TestFakes` directly.
+    pub host_policy: HostPolicy,
 }
 
 impl Settings {
@@ -240,6 +243,7 @@ impl Settings {
             command_timeout: Duration::from_secs(global.command_timeout_secs),
             max_upload_bytes,
             gms_bundle,
+            host_policy: HostPolicy::LinuxOnly,
         })
     }
 

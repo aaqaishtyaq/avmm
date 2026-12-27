@@ -12,6 +12,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use crate::command::{self, CommandOutput, CommandSpec};
+use crate::host::HostPolicy;
 
 pub const DEFAULT_BUILD_BRANCH: &str = "aosp-android-latest-release";
 pub const TARGET_X86_64: &str = "aosp_cf_x86_64_only_phone-userdebug";
@@ -304,17 +305,20 @@ pub fn adb_serial_from_entries(entries: &[StatusEntry]) -> Option<String> {
 pub struct Cvd {
     pub bin: String,
     pub home: PathBuf,
+    host_policy: HostPolicy,
 }
 
 impl Cvd {
-    pub fn new(bin: impl Into<String>, home: PathBuf) -> Self {
+    pub fn new(bin: impl Into<String>, home: PathBuf, host_policy: HostPolicy) -> Self {
         Self {
             bin: bin.into(),
             home,
+            host_policy,
         }
     }
 
     async fn run(&self, args: Vec<String>, timeout: Duration) -> Result<CommandOutput, String> {
+        self.host_policy.check("running `cvd` commands")?;
         let _ = std::fs::create_dir_all(&self.home);
         let spec = CommandSpec::new(self.bin.clone(), args, timeout)
             .env("HOME", self.home.as_os_str().to_os_string());
@@ -424,6 +428,22 @@ impl Cvd {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(target_os = "linux"))]
+    #[tokio::test]
+    async fn strict_host_policy_refuses_to_run_cvd_before_spawn() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("cvd-home");
+        let cvd = Cvd::new(
+            "avmm-must-not-run",
+            home.clone(),
+            HostPolicy::LinuxOnly,
+        );
+        let err = cvd.help(Duration::from_secs(1)).await.unwrap_err();
+        assert!(err.contains("disabled on this host"), "{err}");
+        assert!(err.contains("`cvd`"), "{err}");
+        assert!(!home.exists(), "guard must fail before touching tool state");
+    }
 
     #[test]
     fn default_build_matches_arch() {

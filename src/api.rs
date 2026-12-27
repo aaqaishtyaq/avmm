@@ -215,6 +215,7 @@ async fn upload_apks(
     Query(query): Query<ApkQuery>,
     mut multipart: Multipart,
 ) -> Result<Response, ApiError> {
+    manager.ensure_tool_execution("APK installation")?;
     // Fail fast on unknown/non-running devices before reading a potentially huge upload.
     let record = manager
         .get(&id)
@@ -287,6 +288,7 @@ async fn install_gms(
     Query(query): Query<GmsQuery>,
     request: Request,
 ) -> Result<Response, ApiError> {
+    manager.ensure_tool_execution("GMS installation")?;
     if is_multipart_request(&request) {
         let response = upload_gms_bundle(&manager, &id, request).await?;
         return Ok(gms_install_response(response));

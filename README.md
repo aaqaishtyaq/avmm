@@ -82,8 +82,11 @@ cargo run --release -- doctor
 `doctor` prints a JSON report (`ready`, `platform`, `checks[]`, `notes[]`) and exits `1` if any
 required check fails. The same report is available at `GET /v1/prereqs`.
 
-On macOS/Windows `doctor` reports `ready: false`; the server can still start (useful for API
-development and tests with fake binaries), but device creation will fail when it invokes `cvd`.
+On macOS/Windows `doctor` reports `ready: false` without executing `cvd` or `adb`. The server
+can still start for API/UI development, but every device-tool endpoint (create, fork, pause,
+resume, delete, installs, GMS status, screenshots) fails fast with `501 unsupported_host`
+before spawning anything or persisting a device record. Integration tests explicitly opt into
+a test-only fake-tool host policy so shell-script doubles can run on non-Linux hosts.
 
 ## Build and run
 
@@ -161,7 +164,9 @@ Errors use the JSON envelope:
 
 Provisioning failures additionally include `"device_id"` inside `error`. Codes map to statuses:
 `bad_request` 400, `not_found` 404, `conflict` 409, `payload_too_large` 413,
-`provision_failed` / `upstream_error` 502, `internal_error` 500.
+`unsupported_host` 501, `provision_failed` / `upstream_error` 502, `internal_error` 500.
+`unsupported_host` is returned immediately on non-Linux hosts before any `cvd`/`adb` process
+is spawned or device state is written.
 
 | Method | Path | Description |
 |---|---|---|
@@ -219,8 +224,10 @@ All fields are optional; server defaults apply.
   `202` immediately with `state: "creating"` and provisions in the background; poll
   `GET /v1/devices/{id}` until `state` is `running` or `failed`.
 
-On provisioning failure the record remains in `state: "failed"` with `error` set (and any
-created Cuttlefish group is removed when possible); `DELETE` it to discard the record.
+On a non-Linux host the request is rejected with `501` (`unsupported_host`) before domain
+validation, record creation or tool execution. On provisioning failure the record remains in
+`state: "failed"` with `error` set (and any created Cuttlefish group is removed when possible);
+`DELETE` it to discard the record.
 
 ```sh
 # synchronous create (may take many minutes on the first run: fetch + boot)
@@ -487,22 +494,24 @@ All GMS installs are persisted in `state.json` as part of the device record.
 cargo test
 ```
 
-- **57 unit tests** cover `cvd` argument construction (including suspend/resume selectors)
-  and `status --print` parsing (including log-prefixed and array/object output), ADB serial
-  normalization, the binary AXML manifest parser, APK split grouping, GMS zip extraction
-  safety and ordering, uploaded-filename sanitization and multipart staging, device
-  create/fork validation (GPU/snapshot rules, resource bounds, custom paths, GMS bundles),
-  prerequisite reporting, paused-device guards, fork naming, install-result summaries,
-  command timeouts and state persistence.
-- **8 end-to-end tests** (`tests/fake_e2e.rs`) start the real HTTP router with a `Manager` on
-  an ephemeral port and point `--cvd-bin`/`--adb-bin` at fake shell scripts that simulate
-  `cvd` fetch/create/status/stop/remove/suspend/resume and `adb` wait/getprop/pm/install/
-  screencap. They exercise create/delete and state persistence/restart recovery, APK sideload
-  grouping and failure reporting, GMS bundles from upload and server-local paths, async
-  create, screenshots, caching and failure cleanup, pause/resume (including paused-state
-  `409` guards and upstream failure leaving state unchanged), cold-clone fork from running and
-  paused sources (with `forked_from`, copied config and source untouched), and the embedded
-  UI routes plus `GET /v1/config`.
+- **62 unit tests** (60 on Linux; two non-Linux host-guard tests) cover `cvd` argument
+  construction (including suspend/resume selectors) and `status --print` parsing (including
+  log-prefixed and array/object output), ADB serial normalization, the binary AXML manifest
+  parser, APK split grouping, GMS zip extraction safety and ordering, uploaded-filename
+  sanitization and multipart staging, device create/fork validation (GPU/snapshot rules,
+  resource bounds, custom paths, GMS bundles), host-policy decisions, prerequisite reporting,
+  paused-device guards, fork naming, install-result summaries, command timeouts and state
+  persistence.
+- **9 end-to-end tests** (8 on Linux, plus a non-Linux guard test; `tests/fake_e2e.rs`) start
+  the real HTTP router with a `Manager` on an ephemeral port and point
+  `--cvd-bin`/`--adb-bin` at fake shell scripts that simulate `cvd`
+  fetch/create/status/stop/remove/suspend/resume and `adb` wait/getprop/pm/install/screencap.
+  They exercise create/delete and state persistence/restart recovery, APK sideload grouping
+  and failure reporting, GMS bundles from upload and server-local paths, async create,
+  screenshots, caching and failure cleanup, pause/resume (including paused-state `409` guards
+  and upstream failure leaving state unchanged), cold-clone fork from running and paused
+  sources (with `forked_from`, copied config and source untouched), the embedded UI routes
+  plus `GET /v1/config`, and fail-fast rejection on non-Linux hosts without spawning tools.
 - During development the UI was also exercised in headless Chrome against the real binary with
   the same fake `cvd`/`adb` scripts (65 browser checks covering lifecycle controls, dialog
   validation, upload/GMS flows, live frame rendering and polling stop on pause, tabs, toasts,
@@ -526,6 +535,7 @@ as expected for the selected build and GPU mode.
 | `src/apk.rs` | Binary `AndroidManifest.xml` parser and APK install grouping |
 | `src/device.rs` | Persisted device model, API request/report shapes, shared validation and running guards |
 | `src/gms.rs` | GMS package constants, GApps zip extraction, install ordering, readiness types |
+| `src/host.rs` | Host policy guard: Linux-only in production, explicit test-fakes opt-in for integration tests |
 | `src/upload.rs` | Reusable multipart upload staging: size budget, streaming to disk, filename sanitization |
 | `src/manager/mod.rs` | Device lifecycle (create/pause/resume/fork/delete), locking, state persistence |
 | `src/manager/provision.rs` | Provisioning phases: artifact cache/fetch, `cvd create`, ADB serial, boot, optional GMS |

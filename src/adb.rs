@@ -6,6 +6,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use crate::command::{self, CommandOutput, CommandSpec};
+use crate::host::HostPolicy;
 use crate::util::{remaining, tail};
 
 const WAIT_FOR_DEVICE_CALL_TIMEOUT: Duration = Duration::from_secs(15);
@@ -15,13 +16,19 @@ const WAIT_FOR_DEVICE_RETRY: Duration = Duration::from_millis(500);
 pub struct Adb {
     pub bin: String,
     pub home: std::path::PathBuf,
+    host_policy: HostPolicy,
 }
 
 impl Adb {
-    pub fn new(bin: impl Into<String>, home: std::path::PathBuf) -> Self {
+    pub fn new(
+        bin: impl Into<String>,
+        home: std::path::PathBuf,
+        host_policy: HostPolicy,
+    ) -> Self {
         Self {
             bin: bin.into(),
             home,
+            host_policy,
         }
     }
 
@@ -44,6 +51,7 @@ impl Adb {
     }
 
     async fn run_via(&self, args: Vec<String>, timeout: Duration) -> Result<CommandOutput, String> {
+        self.host_policy.check("running `adb` commands")?;
         command::run(self.spec(args, timeout))
             .await
             .map_err(|e| e.to_string())
@@ -254,6 +262,20 @@ pub fn parse_package_list(output: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(target_os = "linux"))]
+    #[tokio::test]
+    async fn strict_host_policy_refuses_to_run_adb_before_spawn() {
+        let tmp = tempfile::tempdir().unwrap();
+        let adb = Adb::new(
+            "avmm-must-not-run",
+            tmp.path().join("cvd-home"),
+            HostPolicy::LinuxOnly,
+        );
+        let err = adb.version(Duration::from_secs(1)).await.unwrap_err();
+        assert!(err.contains("disabled on this host"), "{err}");
+        assert!(err.contains("`adb`"), "{err}");
+    }
 
     #[test]
     fn parses_package_list() {

@@ -111,8 +111,16 @@ impl Manager {
         }
 
         let manager = Arc::new(Self {
-            cvd: Cvd::new(settings.cvd_bin.clone(), settings.cvd_home.clone()),
-            adb: Adb::new(settings.adb_bin.clone(), settings.cvd_home.clone()),
+            cvd: Cvd::new(
+                settings.cvd_bin.clone(),
+                settings.cvd_home.clone(),
+                settings.host_policy,
+            ),
+            adb: Adb::new(
+                settings.adb_bin.clone(),
+                settings.cvd_home.clone(),
+                settings.host_policy,
+            ),
             settings,
             devices: RwLock::new(devices),
             save_lock: Mutex::new(()),
@@ -199,8 +207,17 @@ impl Manager {
         devices
     }
 
+    /// Fail fast before any Cuttlefish/adb work on hosts where device tools must not run.
+    pub(crate) fn ensure_tool_execution(&self, operation: &str) -> Result<(), ApiError> {
+        self.settings
+            .host_policy
+            .check(operation)
+            .map_err(ApiError::UnsupportedHost)
+    }
+
     /// Fetch a device record and verify it is `running` with an ADB serial.
     async fn running_serial(&self, id: &str) -> Result<String, ApiError> {
+        self.ensure_tool_execution("device operations")?;
         self.get(id)
             .await
             .ok_or_else(|| ApiError::not_found(id))?
@@ -237,6 +254,7 @@ impl Manager {
         self: &Arc<Self>,
         req: CreateDeviceRequest,
     ) -> Result<(DeviceRecord, bool), ApiError> {
+        self.ensure_tool_execution("device creation")?;
         let settings = &self.settings;
 
         let build = req
@@ -326,6 +344,7 @@ impl Manager {
         spec: ProvisionSpec,
         wait: bool,
     ) -> Result<(DeviceRecord, bool), ApiError> {
+        self.ensure_tool_execution("device provisioning")?;
         let id = record.id.clone();
         self.devices
             .write()
@@ -373,6 +392,7 @@ impl Manager {
         source_id: &str,
         req: ForkDeviceRequest,
     ) -> Result<(DeviceRecord, bool), ApiError> {
+        self.ensure_tool_execution("device forking")?;
         let source = self
             .get(source_id)
             .await
@@ -471,6 +491,7 @@ impl Manager {
     /// paused in crosvm; ADB operations are rejected until it is resumed. On failure the
     /// device stays `running` and an upstream error is returned.
     pub async fn pause_device(&self, id: &str) -> Result<DeviceRecord, ApiError> {
+        self.ensure_tool_execution("pausing devices")?;
         let lock = self.device_lock(id).await;
         let _guard = lock.lock().await;
         let record = self
@@ -516,6 +537,7 @@ impl Manager {
     /// Resume a paused device with `cvd --group_name=<group> resume`. On failure the
     /// device stays `paused` and an upstream error is returned.
     pub async fn resume_device(&self, id: &str) -> Result<DeviceRecord, ApiError> {
+        self.ensure_tool_execution("resuming devices")?;
         let lock = self.device_lock(id).await;
         let _guard = lock.lock().await;
         let record = self
@@ -565,6 +587,7 @@ impl Manager {
     /// Remove a device record and stop/remove its Cuttlefish group. Cleanup failures are
     /// reported as warnings; the record is always removed so the caller can move on.
     pub async fn delete_device(&self, id: &str) -> Result<DeleteReport, ApiError> {
+        self.ensure_tool_execution("device deletion")?;
         let lock = self.device_lock(id).await;
         let _guard = lock.lock().await;
 
@@ -604,6 +627,7 @@ impl Manager {
     // ------------------------------------------------------------------
 
     pub async fn screenshot(&self, id: &str, timeout: Duration) -> Result<Vec<u8>, ApiError> {
+        self.ensure_tool_execution("capturing screenshots")?;
         let serial = self.running_serial(id).await?;
         self.adb
             .screenshot(&serial, timeout)

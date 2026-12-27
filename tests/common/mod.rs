@@ -14,6 +14,7 @@ use std::time::Duration;
 
 use avmm::api;
 use avmm::config::Settings;
+use avmm::host::HostPolicy;
 use avmm::manager::Manager;
 use reqwest::StatusCode;
 use serde_json::Value;
@@ -194,6 +195,7 @@ fn make_settings(root: &Path) -> Settings {
         command_timeout: Duration::from_secs(20),
         max_upload_bytes: 64 * 1024 * 1024,
         gms_bundle: None,
+        host_policy: HostPolicy::TestFakes,
     }
 }
 

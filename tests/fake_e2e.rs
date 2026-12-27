@@ -1608,3 +1608,70 @@ async fn restart_marks_in_flight_devices_failed() {
     let manager = Manager::init(env.settings.clone()).await.unwrap();
     assert!(manager.list().await.is_empty());
 }
+
+#[cfg(not(target_os = "linux"))]
+#[tokio::test]
+async fn host_guard_rejects_device_operations_before_spawning_tools() {
+    use avmm::host::HostPolicy;
+
+    let env = TestEnv::start_with(|_, settings| {
+        settings.host_policy = HostPolicy::LinuxOnly;
+    })
+    .await;
+
+    // Health/doctor still work, but neither fake binary is executed on non-Linux.
+    let (status, prereqs) = env.get_json("/v1/prereqs").await;
+    assert_eq!(status, StatusCode::OK);
+    for name in ["cvd", "adb"] {
+        let check = prereqs["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == name)
+            .unwrap();
+        assert_eq!(check["ok"], false, "{check}");
+        assert!(check["detail"].as_str().unwrap().contains("not executed"), "{check}");
+    }
+    assert_eq!(env.cvd_log(), "");
+    assert_eq!(env.adb_log(), "");
+
+    // Create is rejected with 501 before validation, persistence or tool execution.
+    let res = env
+        .client
+        .post(env.url("/v1/devices"))
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    let (status, body) = json_body(res).await;
+    assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
+    assert_error_envelope(&body, "unsupported_host");
+    assert!(body["error"]["message"].as_str().unwrap().contains("requires Linux"));
+    let (_, list) = env.get_json("/v1/devices").await;
+    assert_eq!(list["devices"], json!([]));
+
+    // Other device-tool actions fail fast with the same guard, before device lookup.
+    for (method, path) in [
+        (reqwest::Method::POST, "/v1/devices/nope/pause"),
+        (reqwest::Method::POST, "/v1/devices/nope/resume"),
+        (reqwest::Method::POST, "/v1/devices/nope/fork"),
+        (reqwest::Method::DELETE, "/v1/devices/nope"),
+        (reqwest::Method::GET, "/v1/devices/nope/screenshot"),
+        (reqwest::Method::GET, "/v1/devices/nope/gms"),
+        (reqwest::Method::POST, "/v1/devices/nope/gms"),
+    ] {
+        let res = env
+            .client
+            .request(method, env.url(path))
+            .send()
+            .await
+            .unwrap();
+        let (status, body) = json_body(res).await;
+        assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{path}: {body}");
+        assert_error_envelope(&body, "unsupported_host");
+    }
+
+    assert!(!env.state_file("cvd.log").exists());
+    assert!(!env.state_file("adb.log").exists());
+    assert!(!env.settings.state_file().exists());
+}

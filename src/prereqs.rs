@@ -138,6 +138,18 @@ async fn check_cvd(settings: &Settings) -> Check {
             ),
         };
     };
+    if !settings.host_policy.allows_tool_execution() {
+        return Check {
+            name: "cvd".into(),
+            ok: false,
+            required: true,
+            detail: format!(
+                "found at {} but not executed: Cuttlefish requires Linux with /dev/kvm (host: '{}')",
+                path.display(),
+                std::env::consts::OS
+            ),
+        };
+    }
     let _ = std::fs::create_dir_all(&settings.cvd_home);
     let spec = CommandSpec::new(
         settings.cvd_bin.clone(),
@@ -183,6 +195,18 @@ async fn check_adb(settings: &Settings) -> Check {
             ),
         };
     };
+    if !settings.host_policy.allows_tool_execution() {
+        return Check {
+            name: "adb".into(),
+            ok: false,
+            required: true,
+            detail: format!(
+                "found at {} but not executed: device tools are disabled on this host ('{}')",
+                path.display(),
+                std::env::consts::OS
+            ),
+        };
+    }
     let _ = std::fs::create_dir_all(&settings.cvd_home);
     let spec = CommandSpec::new(
         settings.adb_bin.clone(),

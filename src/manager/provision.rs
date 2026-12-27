@@ -42,6 +42,7 @@ impl Manager {
         spec: &ProvisionSpec,
         t0: Instant,
     ) -> Result<(), ApiError> {
+        self.ensure_tool_execution("device provisioning")?;
         match self.provision_inner(id, spec, t0).await {
             Ok(()) => Ok(()),
             Err(err) => {

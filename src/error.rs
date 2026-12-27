@@ -26,6 +26,9 @@ pub enum ApiError {
     Upstream(String),
 
     #[error("{0}")]
+    UnsupportedHost(String),
+
+    #[error("{0}")]
     Internal(String),
 }
 
@@ -38,6 +41,7 @@ impl ApiError {
             ApiError::ProvisionFailed { .. } => "provision_failed",
             ApiError::PayloadTooLarge(_) => "payload_too_large",
             ApiError::Upstream(_) => "upstream_error",
+            ApiError::UnsupportedHost(_) => "unsupported_host",
             ApiError::Internal(_) => "internal_error",
         }
     }
@@ -50,6 +54,7 @@ impl ApiError {
             ApiError::ProvisionFailed { .. } => StatusCode::BAD_GATEWAY,
             ApiError::PayloadTooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
             ApiError::Upstream(_) => StatusCode::BAD_GATEWAY,
+            ApiError::UnsupportedHost(_) => StatusCode::NOT_IMPLEMENTED,
             ApiError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }

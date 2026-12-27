@@ -20,6 +20,7 @@ pub mod cuttlefish;
 pub mod device;
 pub mod error;
 pub mod gms;
+pub mod host;
 pub mod manager;
 pub mod prereqs;
 pub mod upload;

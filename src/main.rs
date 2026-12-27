@@ -61,7 +61,7 @@ async fn serve(settings: Settings, listen: String) -> anyhow::Result<()> {
     );
     if !cfg!(target_os = "linux") {
         tracing::warn!(
-            "Cuttlefish requires a Linux host with KVM; this host is '{}' so device creation will fail until avmm runs on Linux",
+            "Cuttlefish requires a Linux host with KVM; this host is '{}' so device operations are disabled",
             std::env::consts::OS
         );
     }

@@ -52,6 +52,7 @@ impl Manager {
         files: Vec<PathBuf>,
         grant_permissions: bool,
     ) -> Result<ApkInstallReport, ApiError> {
+        self.ensure_tool_execution("APK installation")?;
         if files.is_empty() {
             return Err(ApiError::BadRequest(
                 "no APK files were uploaded (use multipart form field 'file')".to_string(),
@@ -95,6 +96,7 @@ impl Manager {
         bundle_path: &Path,
         source: String,
     ) -> Result<GmsInstallResponse, ApiError> {
+        self.ensure_tool_execution("GMS installation")?;
         self.running_serial(id).await?;
 
         let meta = std::fs::metadata(bundle_path).map_err(|e| {
@@ -129,6 +131,7 @@ impl Manager {
         bundle_dir: &Path,
         source: String,
     ) -> Result<GmsInstallResponse, ApiError> {
+        self.ensure_tool_execution("GMS installation")?;
         self.running_serial(id).await?;
 
         let lock = self.device_lock(id).await;
@@ -205,6 +208,7 @@ impl Manager {
 
     /// Live GMS readiness check (`pm list packages`), plus the last stored install result.
     pub async fn gms_status(&self, id: &str) -> Result<GmsLiveStatus, ApiError> {
+        self.ensure_tool_execution("GMS status checks")?;
         self.running_serial(id).await?;
 
         let lock = self.device_lock(id).await;
