@@ -24,12 +24,15 @@ use crate::apk::InstallGroup;
 use crate::error::ApiError;
 use crate::util::now_rfc3339;
 
+/// Google Play services (GMS core).
+pub const GMS_CORE: &str = "com.google.android.gms";
+/// Google Services Framework.
+pub const GSF: &str = "com.google.android.gsf";
+/// Google Play Store.
+pub const VENDING: &str = "com.android.vending";
+
 /// Packages AVMM checks for when reporting GMS readiness, in install/priority order.
-pub const EXPECTED_PACKAGES: &[&str] = &[
-    "com.google.android.gms",
-    "com.google.android.gsf",
-    "com.android.vending",
-];
+pub const EXPECTED_PACKAGES: &[&str] = &[GMS_CORE, GSF, VENDING];
 
 /// Hard cap for APK data extracted from a GMS zip (zip-bomb guard).
 pub const MAX_EXTRACTED_APK_BYTES: u64 = 8 * 1024 * 1024 * 1024;
@@ -42,9 +45,9 @@ a GMS-provisioned Cuttlefish image (partner/internal build) supplied via host_pa
 /// Priority used to order package installs for a GMS bundle.
 pub fn install_priority(package: Option<&str>) -> u8 {
     match package {
-        Some("com.google.android.gms") => 0,
-        Some("com.google.android.gsf") => 1,
-        Some("com.android.vending") => 2,
+        Some(GMS_CORE) => 0,
+        Some(GSF) => 1,
+        Some(VENDING) => 2,
         Some(_) => 10,
         None => 20,
     }
